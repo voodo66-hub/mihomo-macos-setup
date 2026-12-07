@@ -131,3 +131,74 @@ http://cachefly.cachefly.net/10mb.test     ← 实测稳定 14.69 Mbps
 - YouTube 720p：勉强可用
 - 大文件下载、4K 视频：不建议
 - 需要稳定带宽：只能付费订阅
+## 六、单源失效的教训（2026-12-07）
+
+某天突然 Gmail 打不开，但其他站点正常。排查过程与结论：
+
+### 现象
+
+```
+mail.google.com       301   ← 能通
+accounts.google.com   000   ← 登录必需，超时
+```
+
+Gmail 页面加载和登录是两条不同链路。`mail.google.com` 能开不代表能登录，
+登录必须过 `accounts.google.com`。
+
+### 根因
+
+节点池全部来自单一源（yoyapai），该源全线失效：
+
+```
+内核日志:
+[TCP] dial 🚀 节点选择 (match GeoSite/google) --> www.google.com:443
+      error: 202.50.253.72:19999 connect error:
+      dial tcp 202.50.253.72:19999: i/o timeout
+```
+
+15 个节点中 14 个直接 i/o timeout，唯一还有响应的切换后也立刻失效。
+
+**不是配置问题，是节点源整体挂了。**
+
+### 修复
+
+换用 5 个源合并，节点数 15 → 215，并且把「Gmail 双域名都能通」的节点
+排在最前面，让 select 组默认优先选到。
+
+### 学到的三件事
+
+**1. 单源必然有全线失效的风险**
+
+至少配 3 个源。任一源挂掉不影响整体。
+
+**2. 验证要测完整链路，不是单点**
+
+Gmail 必须同时验证：
+
+```
+mail.google.com      页面加载
+accounts.google.com  登录鉴权
+apis.google.com      接口调用
+ssl.gstatic.com      静态资源（用真实资源路径，根路径 404 是正常的）
+```
+
+**3. 判定条件要符合真实语义**
+
+排查时踩过的误判：
+
+| 误判 | 真相 |
+|---|---|
+| `301`/`302` 当失败 | 重定向是正常的，应接受 2xx/3xx |
+| `generate_204` 返回 204 当失败 | 204 才是正常响应 |
+| `ssl.gstatic.com` 根路径 404 当故障 | 根路径本来就没内容，要用真实资源路径 |
+| `accounts.google.com` 只回 365 字节当劫持 | 实际是 `Moved Temporarily` 登录跳转页，看内容里有没有 `ServiceLogin` |
+
+### 快速排查顺序
+
+```
+1. proxy-check     节点还活着吗
+2. 看内核日志      有没有 i/o timeout
+3. 测完整链路      别只测一个域名
+4. 换源            存活太少就从本文件挑新源
+5. proxy-fast      有新节点后按带宽挑最快的
+```
