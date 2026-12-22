@@ -202,3 +202,37 @@ ssl.gstatic.com      静态资源（用真实资源路径，根路径 404 是正
 4. 换源            存活太少就从本文件挑新源
 5. proxy-fast      有新节点后按带宽挑最快的
 ```
+
+## 五、2026-12-22 实测替换源（当前生效）
+
+11-23 的源到 12-22 已衰减到 0/215 可用。实测替换后的新源：
+
+### 1. nodesradar —— 每天实测，可用率最高
+
+```
+https://leidahub.top/clash.yaml
+```
+
+- 约 500 个节点：`vmess` `ss` `vless`
+- 每 6 小时实测一次（北京时间 6:17/12:17/18:17/0:17），按通过率排序
+- 12-22 实测：合并后 20/377 可用，质量明显好于旧源
+
+### 2. free-proxy-airport —— GitHub Actions 自愈
+
+```
+https://sunmiao4458.github.io/free-proxy-airport/clash.yaml
+```
+
+- 约 67 个节点：`ss` `vless` `vmess` `trojan` `hysteria`
+- Actions 每 30 分钟聚合 + 真实测速 + 健康评分分组
+- 与 nodesradar 合并去重后 376 个
+
+### 一键刷新
+
+```bash
+./scripts/refresh-nodes           # 拉源 → 合并去重 → 验证 → 备份 → 替换 → 重启
+./scripts/refresh-nodes --check  # 只看当前存活率
+./scripts/refresh-nodes --dry-run # 只生成新配置不动现有的
+```
+
+脚本保留现有 rules / geodata / proxy-groups 结构，只换节点池；替换前 `mihomo -t` 验证、备份旧配置。

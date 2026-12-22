@@ -1,0 +1,126 @@
+#!/bin/bash
+# 免费节点池刷新 —— 节点大面积失效时一条命令换新
+#
+# 为什么需要：免费节点寿命极短（实测 216 个节点一个月内从 20 个可用衰减到 0），
+# 每次都要手工拉源、合并、改配置、验证。本脚本固化全流程。
+#
+# 流程：拉两个源 → 合并去重 → 重建 config.yaml（保留 rules/geodata）
+#       → mihomo -t 语法验证 → 备份 → 替换 → 重启
+#
+# 用法：
+#   refresh-nodes            # 刷新节点池（自动备份 + 验证 + 重启）
+#   refresh-nodes --dry-run  # 只拉取合并，不动现有配置
+#   refresh-nodes --check    # 只检查现有配置的存活率
+
+set -u
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+MIHOMO="$HOME/.local/bin/mihomo"
+CFG="$HOME/.config/mihomo/config.yaml"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+DRY=0
+CHECK=0
+[ "${1:-}" = "--dry-run" ] && DRY=1
+[ "${1:-}" = "--check" ] && CHECK=1
+
+# 源（2026-12-22 实测可用）
+SRC_RADAR="https://leidahub.top/clash.yaml"          # nodesradar，每天实测
+SRC_AIRPORT="https://sunmiao4458.github.io/free-proxy-airport/clash.yaml"  # GitHub Actions 自愈机场
+
+log() { echo "[refresh] $*"; }
+
+if [ "$CHECK" -eq 1 ]; then
+  N=$(grep -cE '^- name:|^- {name:' "$CFG" 2>/dev/null || echo 0)
+  echo "当前配置节点数: $N"
+  proxy-check 2>&1 | head -12
+  exit 0
+fi
+
+log "拉取源 1: nodesradar"
+curl -sL --max-time 30 -o "$TMP/radar.yaml" "$SRC_RADAR" || log "❌ 源 1 拉取失败"
+R1=$(wc -l < "$TMP/radar.yaml" 2>/dev/null || echo 0)
+
+log "拉取源 2: free-proxy-airport"
+curl -sL --max-time 30 -o "$TMP/airport.yaml" "$SRC_AIRPORT" || log "❌ 源 2 拉取失败"
+R2=$(wc -l < "$TMP/airport.yaml" 2>/dev/null || echo 0)
+
+log "radar=$R1 行 airport=$R2 行"
+
+if [ "$R1" -lt 100 ] && [ "$R2" -lt 100 ]; then
+  log "❌ 两个源都没拉到有效内容，放弃（不动现有配置）"
+  exit 1
+fi
+
+log "合并去重 + 重建配置"
+python3 - "$TMP" <<'PY'
+import os, sys, yaml
+
+tmp = sys.argv[1]
+
+def load_proxies(path):
+    try:
+        d = yaml.safe_load(open(path))
+        return d.get('proxies') or []
+    except Exception as e:
+        print(f"[refresh] 解析 {path} 失败: {e}")
+        return []
+
+proxies = load_proxies(f'{tmp}/radar.yaml') + load_proxies(f'{tmp}/airport.yaml')
+
+seen, merged = set(), []
+for p in proxies:
+    key = (p.get('server'), p.get('port'), p.get('type'))
+    if key in seen or not p.get('server') or not p.get('name'):
+        continue
+    seen.add(key)
+    merged.append(p)
+
+print(f"[refresh] 合并去重后 {len(merged)} 个节点")
+
+# 现有配置的非节点部分
+try:
+    cfg = yaml.safe_load(open(os.path.expanduser('~/.config/mihomo/config.yaml')))
+except Exception as e:
+    print(f"[refresh] 读取现有配置失败: {e}"); sys.exit(1)
+
+names = [p['name'] for p in merged]
+cfg['proxies'] = merged
+cfg['proxy-groups'] = [
+    {'name': '♻️ 自动选择', 'type': 'url-test',
+     'url': 'http://www.gstatic.com/generate_204', 'interval': 300, 'tolerance': 80,
+     'proxies': names},
+    {'name': '🚀 节点选择', 'type': 'select', 'proxies': ['♻️ 自动选择'] + names},
+]
+
+out = yaml.dump(cfg, allow_unicode=True, default_flow_style=False,
+                 sort_keys=False, width=4096)
+open(f'{tmp}/config-new.yaml', 'w').write(out)
+print(f"[refresh] 新配置 {len(out.splitlines())} 行已生成")
+PY
+
+if [ "$DRY" -eq 1 ]; then
+  log "dry-run：新配置在 $TMP/config-new.yaml，未替换"
+  $MIHOMO -t -d "$HOME/.config/mihomo" -f "$TMP/config-new.yaml" 2>&1 | tail -2
+  exit 0
+fi
+
+# 语法验证
+log "mihomo -t 验证新配置"
+if ! $MIHOMO -t -d "$HOME/.config/mihomo" -f "$TMP/config-new.yaml" 2>&1 | tail -1 | grep -q "successful"; then
+  log "❌ 新配置验证失败，不动现有配置"
+  exit 1
+fi
+
+# 备份 + 替换 + 重启
+BAK="$HOME/.config/mihomo/config.yaml.bak-refresh-$(date +%Y%m%d_%H%M%S)"
+cp "$CFG" "$BAK"
+log "✅ 已备份到 $(basename "$BAK")"
+cp "$TMP/config-new.yaml" "$CFG"
+log "✅ 配置已替换"
+launchctl kickstart -k gui/"$(id -u)"/com.user.mihomo 2>/dev/null
+sleep 5
+log "✅ mihomo 已重启"
+echo
+echo "接下来跑 proxy-check 看存活率，proxy-fast 切最快节点。"
