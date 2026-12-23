@@ -36,10 +36,14 @@ done
 if [ "$READY" = "1" ]; then
     networksetup -setwebproxy "Wi-Fi" 127.0.0.1 7890
     networksetup -setsecurewebproxy "Wi-Fi" 127.0.0.1 7890
+    # 2026-12-23：SOCKS 必须显式设。漏了这行会导致 SOCKS 残留历史错误值
+    # （实测残留过 172.20.10.1:8081，mihomo 从不监听 8081，所有走 SOCKS 的
+    # 应用静默失败——HTTP 代理正常但浏览器/微信等 SOCKS 客户端全挂）。
+    networksetup -setsocksfirewallproxy "Wi-Fi" 127.0.0.1 7890
     networksetup -setproxybypassdomains "Wi-Fi" "*.local" "169.254/16" \
         "127.0.0.1" "192.168.0.0/16" "10.0.0.0/8" "172.16.0.0/12"
     networksetup -setautoproxystate "Wi-Fi" off
-    echo "系统代理已设置"
+    echo "系统代理已设置（含 SOCKS）"
 else
     echo "内核启动超时，未设置系统代理"
 fi
