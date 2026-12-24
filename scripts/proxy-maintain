@@ -1,0 +1,54 @@
+#!/bin/bash
+# 节点池定时维护 —— 每天跑一次：存活率低就刷新池，然后切稳定节点
+#
+# 为什么需要：免费节点每天衰减（实测 20 → 10 → 0），不维护的话
+# 用户某天早上发现代理又不通。proxy-stable 选的是「稳定 + 带宽够用」
+# 的节点（Kai 2026-12-24 定的标准），不是最快。
+#
+# 流程：
+#   1. proxy-check 统计存活率
+#   2. 存活率 < 30% → refresh-nodes 换新池（带验证 + 备份 + 重启）
+#   3. proxy-stable --auto 切稳定节点
+#   4. 结果写日志
+
+set -uo pipefail
+
+ROOT="$HOME/projects/修复vpn"
+LOG="$ROOT/state/maintain.log"
+mkdir -p "$ROOT/state"
+ALIVE_THRESHOLD="${MAINTAIN_ALIVE_THRESHOLD:-30}"   # 百分比
+
+log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; echo "$*"; }
+
+echo "[$(date '+%F %T')] === 维护开始 ===" | tee -a "$LOG"
+
+# ---- 1. 存活率 ----
+ALIVE_LINE=$(proxy-check 2>/dev/null | grep "可用:" | head -1)
+ALIVE=$(echo "$ALIVE_LINE" | grep -oE '[0-9]+' | head -1)
+TOTAL=$(echo "$ALIVE_LINE" | grep -oE '[0-9]+' | tail -1)
+if [ -z "$ALIVE" ] || [ -z "$TOTAL" ] || [ "$TOTAL" -eq 0 ]; then
+  log "⚠️ 无法读取存活率（proxy-check 失败），直接尝试切稳定节点"
+else
+  RATE=$(( ALIVE * 100 / TOTAL ))
+  log "存活率: ${ALIVE}/${TOTAL} (${RATE}%)"
+  if [ "$RATE" -lt "$ALIVE_THRESHOLD" ]; then
+    log "存活率低于 ${ALIVE_THRESHOLD}%，刷新节点池"
+    if bash "$ROOT/scripts/refresh-nodes" >> "$LOG" 2>&1; then
+      log "✅ 节点池已刷新"
+    else
+      log "⚠️ 刷新失败，沿用现有池继续选节点"
+    fi
+  else
+    log "存活率健康，无需刷新"
+  fi
+fi
+
+# ---- 2. 切稳定节点 ----
+log "运行 proxy-stable"
+if bash "$ROOT/scripts/proxy-stable" --auto >> "$LOG" 2>&1; then
+  log "✅ 维护完成"
+else
+  log "⚠️ proxy-stable 失败"
+fi
+
+echo "[$(date '+%F %T')] === 维护结束 ===" >> "$LOG"

@@ -1,0 +1,159 @@
+#!/bin/bash
+# 稳定优先的节点选择 —— 不是最快，是「稳定 + 流量够用」
+#
+# 与 proxy-fast 的区别：
+#   proxy-fast  选绝对最快的（单点带宽冠军，波动大）
+#   proxy-stable 两次测速都达标才算稳定，选达标里延迟最低的
+#
+# 判据（2026-12-24 Kai 定）：
+#   · 带宽下限 2 Mbps（够视频/日常浏览，不追极限）
+#   · 每个节点测两次，两次都 >= 下限才算「稳定」
+#   · 达标节点里选延迟最低的（低延迟路由通常更稳）
+#   · 全部不达标时降级：选单次达标的；仍无则选延迟最低的（保连通）
+
+set -uo pipefail
+
+CONF="${MIHOMO_CONFIG:-$HOME/.config/mihomo/config.yaml}"
+API="http://127.0.0.1:9099"
+PORT="${MIHOMO_PORT:-7890}"
+TEST_URL="http://cachefly.cachefly.net/10mb.test"
+FLOOR="${STABLE_FLOOR:-2}"     # Mbps 下限，可环境变量覆盖
+AUTO=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --auto|-a) AUTO=1 ;;
+        --help|-h)
+            echo "用法: proxy-stable [--auto]"
+            echo "  无参数   测速并显示达标名单，不切换"
+            echo "  --auto   自动切到稳定节点"
+            echo "  STABLE_FLOOR=3 proxy-stable   自定义带宽下限"
+            exit 0
+            ;;
+    esac
+done
+
+if ! pgrep -f "mihomo -f $CONF" > /dev/null; then
+    echo "代理未运行，请先执行 proxy-on"
+    exit 1
+fi
+if ! curl -s -o /dev/null --max-time 5 "$API/version"; then
+    echo "内核 API 不可达（${API}）"
+    exit 1
+fi
+
+export API PORT TEST_URL FLOOR AUTO
+python3 - <<'PYEOF'
+import json, os, subprocess, sys, time, urllib.parse, urllib.request
+
+API = os.environ["API"]
+PORT = os.environ["PORT"]
+URL = os.environ["TEST_URL"]
+FLOOR = float(os.environ["FLOOR"])
+AUTO = os.environ.get("AUTO") == "1"
+
+
+def req(path, data=None):
+    r = urllib.request.Request(
+        f"{API}{path}",
+        data=json.dumps(data).encode() if data else None,
+        method="PUT" if data else "GET",
+        headers={"Content-Type": "application/json"},
+    )
+    return urllib.request.urlopen(r, timeout=8).read()
+
+
+proxies = json.loads(req("/proxies"))["proxies"]
+sel = [k for k, v in proxies.items() if v.get("type") == "Selector" and k != "GLOBAL"]
+if not sel:
+    print("找不到选择组")
+    sys.exit(1)
+GROUP = sel[0]
+
+# 延迟探测（稳定性代理指标：低延迟节点路由通常更稳）
+def latency(n):
+    try:
+        d = json.loads(req(f"/proxies/{urllib.parse.quote(n)}"))["history"][-1]
+        return d.get("delay", 9999)
+    except Exception:
+        return 9999
+
+
+def switch(n):
+    req(f"/proxies/{urllib.parse.quote(GROUP)}", {"name": n})
+
+
+def bw(timeout=20):
+    tmp = "/tmp/_proxystable.bin"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    t0 = time.time()
+    try:
+        subprocess.run(
+            ["curl", "-s", "-x", f"http://127.0.0.1:{PORT}", "-o", tmp,
+             "--max-time", str(timeout), URL],
+            timeout=timeout + 6)
+    except Exception:
+        pass
+    dt = time.time() - t0
+    sz = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    return (sz / dt / 1024 / 1024 * 8) if dt > 0 else 0.0
+
+
+names = [n for n in proxies[GROUP]["all"]
+         if n not in ("♻️ 自动选择", "DIRECT", "REJECT")]
+print(f"组: {GROUP}  节点: {len(names)}")
+print(f"带宽下限: {FLOOR} Mbps（两次测速都达标才算稳定）")
+print()
+
+results = []
+for i, n in enumerate(names, 1):
+    try:
+        switch(n)
+    except Exception:
+        continue
+    time.sleep(0.2)
+    m1 = bw()
+    m2 = bw() if m1 >= FLOOR else 0.0   # 第一次达标才测第二次
+    results.append((n, m1, m2))
+    tag = "稳定" if (m1 >= FLOOR and m2 >= FLOOR) else ("单次" if m1 >= FLOOR else "不达标")
+    print(f"  {i:3}/{len(names)}  {m1:6.2f}/{m2:6.2f} Mbps  [{tag}] {n[:36]}", flush=True)
+
+if not results:
+    print("所有节点测速失败")
+    sys.exit(1)
+
+stable = [r for r in results if r[1] >= FLOOR and r[2] >= FLOOR]
+single = [r for r in results if r not in stable and r[1] >= FLOOR]
+others = [r for r in results if r not in stable and r not in single]
+
+print()
+print("=" * 62)
+print(f"稳定（两次都 >= {FLOOR} Mbps）: {len(stable)}/{len(results)}")
+for n, m1, m2 in sorted(stable, key=lambda x: latency(x[0])):
+    print(f"  [稳定] {min(m1,m2):6.2f} Mbps  延迟 {latency(n):5d}ms  {n[:36]}")
+
+if stable:
+    best = min(stable, key=lambda r: latency(r[0]))
+    reason = f"两次测速均 >= {FLOOR} Mbps，达标节点中延迟最低"
+elif single:
+    best = max(single, key=lambda r: min(r[1], r[2]))
+    reason = f"无两次达标节点，降级选单次达标的最高带宽"
+else:
+    best = max(others, key=lambda r: r[1])
+    reason = "全部不达标，选最高带宽保连通"
+
+if AUTO:
+    switch(best[0])
+    print()
+    print(f"已切换到: {best[0]}")
+    print(f"理由: {reason}")
+else:
+    switch(best[0])
+    print()
+    print(f"已切换到: {best[0]}")
+    print(f"理由: {reason}")
+    print("（可用 --auto 跳过此提示）")
+PYEOF
