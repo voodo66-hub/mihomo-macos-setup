@@ -36,7 +36,7 @@ proxy-check     检查节点还剩几个活着
 proxy-fast      实测所有节点的真实下载带宽，排序后切到最快的
 proxy-stable    稳定优先：两次测速都达标才选，达标里挑延迟最低的
 refresh-nodes   免费节点大面积失效时一键换新池（拉源→合并→验证→替换）
-proxy-maintain  每天 08:00 定时维护：存活率低自动刷新池 + 切稳定节点
+proxy-maintain  每周日 05:00 定时维护：池每 14 天自动刷新 + 切稳定节点
 ```
 
 ### proxy-fast

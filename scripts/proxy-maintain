@@ -1,13 +1,19 @@
 #!/bin/bash
-# 节点池定时维护 —— 每天跑一次：存活率低就刷新池，然后切稳定节点
+# 节点池定时维护 —— 每周日 05:00 跑一次（Kai 2026-12-24 定的节奏）
 #
-# 为什么需要：免费节点每天衰减（实测 20 → 10 → 0），不维护的话
+# 为什么需要：免费节点持续衰减（实测 20 → 10 → 0），不维护的话
 # 用户某天早上发现代理又不通。proxy-stable 选的是「稳定 + 带宽够用」
-# 的节点（Kai 2026-12-24 定的标准），不是最快。
+# 的节点（Kai 定的标准），不是最快。
+#
+# 节奏（two 件事分开）：
+#   · 选择节点：每周一次，每次维护都做
+#   · 刷新节点池：每两周一次（launchd 只能按日历触发，用 state 文件
+#     记上次刷新日期补足「隔周」语义）
 #
 # 流程：
-#   1. proxy-check 统计存活率
-#   2. 存活率 < 30% → refresh-nodes 换新池（带验证 + 备份 + 重启）
+#   1. 距上次刷新 >= 14 天 → refresh-nodes 换新池（带验证 + 备份 + 重启）
+#   2. proxy-check 统计存活率（仅作记录，不作为刷新的唯一判据——
+#      按固定周期刷新比按存活率更可预测）
 #   3. proxy-stable --auto 切稳定节点
 #   4. 结果写日志
 
@@ -16,31 +22,48 @@ set -uo pipefail
 ROOT="$HOME/projects/修复vpn"
 LOG="$ROOT/state/maintain.log"
 mkdir -p "$ROOT/state"
-ALIVE_THRESHOLD="${MAINTAIN_ALIVE_THRESHOLD:-30}"   # 百分比
 
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; echo "$*"; }
 
 echo "[$(date '+%F %T')] === 维护开始 ===" | tee -a "$LOG"
 
-# ---- 1. 存活率 ----
+# ---- 1. 按 14 天周期决定是否刷新池 ----
+LAST_REFRESH_FILE="$ROOT/state/last-refresh-date"
+REFRESH_INTERVAL_DAYS="${REFRESH_INTERVAL_DAYS:-14}"
+need_refresh=0
+if [ ! -f "$LAST_REFRESH_FILE" ]; then
+  need_refresh=1
+  log "无上次刷新记录，判定需要刷新"
+else
+  LAST_EPOCH=$(date -j -f "%F" "$(cat "$LAST_REFRESH_FILE")" +%s 2>/dev/null || echo 0)
+  NOW_EPOCH=$(date +%s)
+  DAYS=$(( (NOW_EPOCH - LAST_EPOCH) / 86400 ))
+  if [ "$DAYS" -ge "$REFRESH_INTERVAL_DAYS" ]; then
+    need_refresh=1
+    log "距上次刷新 ${DAYS} 天（>= ${REFRESH_INTERVAL_DAYS}），判定需要刷新"
+  else
+    log "距上次刷新 ${DAYS} 天，未到 ${REFRESH_INTERVAL_DAYS} 天，跳过刷新"
+  fi
+fi
+
+if [ "$need_refresh" -eq 1 ]; then
+  if bash "$ROOT/scripts/refresh-nodes" >> "$LOG" 2>&1; then
+    date +%F > "$LAST_REFRESH_FILE"
+    log "✅ 节点池已刷新，日期已记录"
+  else
+    log "⚠️ 刷新失败，沿用现有池继续选节点"
+  fi
+fi
+
+# ---- 2. 存活率（仅记录）----
 ALIVE_LINE=$(proxy-check 2>/dev/null | grep "可用:" | head -1)
 ALIVE=$(echo "$ALIVE_LINE" | grep -oE '[0-9]+' | head -1)
 TOTAL=$(echo "$ALIVE_LINE" | grep -oE '[0-9]+' | tail -1)
-if [ -z "$ALIVE" ] || [ -z "$TOTAL" ] || [ "$TOTAL" -eq 0 ]; then
-  log "⚠️ 无法读取存活率（proxy-check 失败），直接尝试切稳定节点"
-else
+if [ -n "$ALIVE" ] && [ -n "$TOTAL" ] && [ "$TOTAL" -gt 0 ]; then
   RATE=$(( ALIVE * 100 / TOTAL ))
   log "存活率: ${ALIVE}/${TOTAL} (${RATE}%)"
-  if [ "$RATE" -lt "$ALIVE_THRESHOLD" ]; then
-    log "存活率低于 ${ALIVE_THRESHOLD}%，刷新节点池"
-    if bash "$ROOT/scripts/refresh-nodes" >> "$LOG" 2>&1; then
-      log "✅ 节点池已刷新"
-    else
-      log "⚠️ 刷新失败，沿用现有池继续选节点"
-    fi
-  else
-    log "存活率健康，无需刷新"
-  fi
+else
+  log "存活率读取失败，继续选节点"
 fi
 
 # ---- 2. 切稳定节点 ----
