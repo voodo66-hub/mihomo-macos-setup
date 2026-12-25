@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.self.proxy-net-switch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/chenchen/projects/修复vpn/scripts/proxy-net-switch</string>
+  </array>
+  <key>StartInterval</key><integer>120</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/Users/chenchen/projects/修复vpn/state/net-switch-launchd.log</string>
+  <key>StandardErrorPath</key><string>/Users/chenchen/projects/修复vpn/state/net-switch-launchd.err.log</string>
+</dict></plist>

@@ -1,0 +1,75 @@
+#!/bin/bash
+# 网络切换自适应 —— 连公司网络关 mihomo，离开自动开回来
+#
+# 背景（2026-12-25 Kai 定）：公司网络（airliquide-guest）自带 VPN 直通外网，
+# mihomo 节点从公司网络连不通（实测 Google 走代理 000，直连 200）。
+# 连公司网络时 mihomo 反而碍事，必须自动让路。
+#
+# 逻辑：
+#   当前 SSID 匹配公司网络 → proxy-off（停服务 + 关系统代理）
+#   其它网络 / 未连接    → proxy-on（开服务 + 设系统代理）
+#   幂等：状态没变就不动
+#
+# 用法：手动跑一次，或由 launchd 定时/网络变化触发
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OFF="$SCRIPT_DIR/proxy-off"
+ON="$SCRIPT_DIR/proxy-on"
+
+# 公司网络 SSID 列表（大小写不敏感，模糊匹配）
+COMPANY_PATTERNS=("airliquide")
+
+STATE_DIR="$HOME/projects/修复vpn/state"
+mkdir -p "$STATE_DIR"
+log() { echo "[$(date '+%F %T')] $*" >> "$STATE_DIR/net-switch.log"; }
+
+# 当前 SSID（en0 优先，退而求其次取第一个 active 的）
+CURRENT_SSID=""
+for IFACE in en0 en1 en2; do
+  SSID=$(networksetup -getairportnetwork "$IFACE" 2>/dev/null | sed 's/.*: //')
+  if [ -n "$SSID" ] && [ "$SSID" != "You are not associated with an AirPort network." ]; then
+    CURRENT_SSID="$SSID"
+    break
+  fi
+done
+
+[ -z "$CURRENT_SSID" ] && CURRENT_SSID="(未连接 Wi-Fi)"
+
+# 判断是否公司网络
+IS_COMPANY=0
+PATTERN=$(IFS='|'; echo "${COMPANY_PATTERNS[*]}")
+if echo "$CURRENT_SSID" | grep -qiE "$PATTERN"; then
+  IS_COMPANY=1
+fi
+
+log "SSID=${CURRENT_SSID} 公司网络=${IS_COMPANY}"
+
+if [ "$IS_COMPANY" -eq 1 ]; then
+  # 公司网络：确保代理关闭
+  if pgrep -f "mihomo -f" > /dev/null; then
+    bash "$OFF"
+    log "✅ 公司网络，已关闭 mihomo"
+    echo "🏢 公司网络（$CURRENT_SSID）：已关闭代理，走公司自带 VPN"
+  else
+    # 可能只是系统代理还开着
+    networksetup -setwebproxystate "Wi-Fi" off 2>/dev/null
+    networksetup -setsecurewebproxystate "Wi-Fi" off 2>/dev/null
+    log "公司网络，代理已是关闭状态"
+    echo "🏢 公司网络：代理已关闭"
+  fi
+else
+  # 非公司网络：确保代理开启
+  if ! pgrep -f "mihomo -f" > /dev/null; then
+    bash "$ON"
+    log "✅ 离开公司网络，已开启 mihomo"
+    echo "🏠 普通网络（$CURRENT_SSID）：已开启代理"
+  else
+    # mihomo 在跑但系统代理可能被关了，补上
+    networksetup -setwebproxy "Wi-Fi" 127.0.0.1 7890 2>/dev/null
+    networksetup -setsecurewebproxy "Wi-Fi" 127.0.0.1 7890 2>/dev/null
+    log "普通网络，代理已运行，补齐系统代理"
+    echo "🏠 普通网络：代理正常"
+  fi
+fi
