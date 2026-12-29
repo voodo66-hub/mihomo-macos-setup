@@ -102,9 +102,30 @@ def bw(timeout=20):
     return (sz / dt / 1024 / 1024 * 8) if dt > 0 else 0.0
 
 
-names = [n for n in proxies[GROUP]["all"]
-         if n not in ("♻️ 自动选择", "DIRECT", "REJECT")]
-print(f"组: {GROUP}  节点: {len(names)}")
+all_names = [n for n in proxies[GROUP]["all"]
+             if n not in ("♻️ 自动选择", "DIRECT", "REJECT")]
+
+# 2026-12-29 优化：先用 proxy-check 预筛存活节点，避免逐个测 500+ 死节点
+# （旧版全量测要跑几小时，实际 95% 是死节点，每个都白等 20 秒超时）。
+try:
+    import re
+    chk = subprocess.check_output(["proxy-check"], text=True, timeout=180)
+    # proxy-check 存活行格式："   🇩🇪 德国 | DEU 9      847ms"
+    # 节点名本身含 |，不能按 | 切；正确做法是去掉行首空格 + 行尾 "NNNms"
+    alive = []
+    for line in chk.splitlines():
+        m = re.match(r"^\s+(.+?)\s+\d+ms\s*$", line)
+        if m:
+            alive.append(m.group(1).strip())
+    names = [n for n in alive if n in all_names]
+    if not names:
+        names = all_names
+    print(f"存活预筛: {len(names)}/{len(all_names)}（跳过了 {len(all_names)-len(names)} 个死节点）")
+except Exception as exc:
+    names = all_names
+    print(f"存活预筛失败({exc})，退回全量 {len(names)} 个")
+
+print(f"组: {GROUP}  待测: {len(names)}")
 print(f"带宽下限: {FLOOR} Mbps（两次测速都达标才算稳定）")
 print()
 
