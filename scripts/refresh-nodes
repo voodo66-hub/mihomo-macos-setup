@@ -25,9 +25,17 @@ CHECK=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 [ "${1:-}" = "--check" ] && CHECK=1
 
-# 源（2026-12-22 实测可用）
-SRC_RADAR="https://leidahub.top/clash.yaml"          # nodesradar，每天实测
-SRC_AIRPORT="https://sunmiao4458.github.io/free-proxy-airport/clash.yaml"  # GitHub Actions 自愈机场
+# 源（2026-12-29 实测重选，按 TCP 存活率筛过）
+# 旧主源 leidahub.top 实测 0/500 TCP 可达，已降为补充；
+# 新主力是三个经发布端实测筛选的源（合计 320 节点，64 存活 = 20%）：
+#   - MetaFetch：每小时整点更新（Cloudflare Workers），232 节点，30.4% TCP 存活
+#   - lemonnova：唯一硬带宽门槛（三轮下载中位数 >=0.5MB/s，亚洲高速 >=2MB/s），
+#               节点名直接标实测带宽（如 "爱沙尼亚 3-6MB/s"），83 节点
+#   - sunmiao：mihomo /delay 真实 HTTP 204 测试，61 节点，42.6% TCP 存活
+SRC_METAFETCH="https://fastly.jsdelivr.net/gh/lanzm/MetaFetch@master/list.meta.yml"
+SRC_LEMONNOVA="https://lemonnova.github.io/free-clash-nodes/sub/auto.yaml"
+SRC_AIRPORT="https://sunmiao4458.github.io/free-proxy-airport/clash.yaml"
+SRC_RADAR="https://leidahub.top/clash.yaml"          # 补充（实测存活率极低）
 
 log() { echo "[refresh] $*"; }
 
@@ -38,18 +46,26 @@ if [ "$CHECK" -eq 1 ]; then
   exit 0
 fi
 
-log "拉取源 1: nodesradar"
-curl -sL --max-time 30 -o "$TMP/radar.yaml" "$SRC_RADAR" || log "❌ 源 1 拉取失败"
-R1=$(wc -l < "$TMP/radar.yaml" 2>/dev/null || echo 0)
+log "拉取源 1: MetaFetch"
+curl -sL --max-time 30 -o "$TMP/metafetch.yaml" "$SRC_METAFETCH" || log "❌ MetaFetch 拉取失败"
+R1=$(wc -l < "$TMP/metafetch.yaml" 2>/dev/null || echo 0)
 
-log "拉取源 2: free-proxy-airport"
-curl -sL --max-time 30 -o "$TMP/airport.yaml" "$SRC_AIRPORT" || log "❌ 源 2 拉取失败"
-R2=$(wc -l < "$TMP/airport.yaml" 2>/dev/null || echo 0)
+log "拉取源 2: lemonnova"
+curl -sL --max-time 30 -o "$TMP/lemonnova.yaml" "$SRC_LEMONNOVA" || log "❌ lemonnova 拉取失败"
+R2=$(wc -l < "$TMP/lemonnova.yaml" 2>/dev/null || echo 0)
 
-log "radar=$R1 行 airport=$R2 行"
+log "拉取源 3: free-proxy-airport"
+curl -sL --max-time 30 -o "$TMP/airport.yaml" "$SRC_AIRPORT" || log "❌ airport 拉取失败"
+R3=$(wc -l < "$TMP/airport.yaml" 2>/dev/null || echo 0)
 
-if [ "$R1" -lt 100 ] && [ "$R2" -lt 100 ]; then
-  log "❌ 两个源都没拉到有效内容，放弃（不动现有配置）"
+log "拉取源 4: nodesradar（补充）"
+curl -sL --max-time 30 -o "$TMP/radar.yaml" "$SRC_RADAR" || log "❌ radar 拉取失败"
+R4=$(wc -l < "$TMP/radar.yaml" 2>/dev/null || echo 0)
+
+log "metafetch=$R1 行 lemonnova=$R2 行 airport=$R3 行 radar=$R4 行"
+
+if [ "$R1" -lt 100 ] && [ "$R2" -lt 100 ] && [ "$R3" -lt 100 ]; then
+  log "❌ 三个主力源都没拉到有效内容，放弃（不动现有配置）"
   exit 1
 fi
 
@@ -67,7 +83,9 @@ def load_proxies(path):
         print(f"[refresh] 解析 {path} 失败: {e}")
         return []
 
-proxies = load_proxies(f'{tmp}/radar.yaml') + load_proxies(f'{tmp}/airport.yaml')
+proxies = []
+for f in ('metafetch.yaml', 'lemonnova.yaml', 'airport.yaml', 'radar.yaml'):
+    proxies += load_proxies(f'{tmp}/{f}')
 
 seen, merged = set(), []
 for p in proxies:
@@ -89,7 +107,7 @@ names = [p['name'] for p in merged]
 cfg['proxies'] = merged
 cfg['proxy-groups'] = [
     {'name': '♻️ 自动选择', 'type': 'url-test',
-     'url': 'http://www.gstatic.com/generate_204', 'interval': 300, 'tolerance': 80,
+     'url': 'http://www.gstatic.com/generate_204', 'interval': 120, 'tolerance': 50,
      'proxies': names},
     {'name': '🚀 节点选择', 'type': 'select', 'proxies': ['♻️ 自动选择'] + names},
 ]

@@ -236,3 +236,25 @@ https://sunmiao4458.github.io/free-proxy-airport/clash.yaml
 ```
 
 脚本保留现有 rules / geodata / proxy-groups 结构，只换节点池；替换前 `mihomo -t` 验证、备份旧配置。
+
+## 六、2026-12-29 源质量实测与最终组合
+
+全量 TCP 实测（80 并发 / 3s 超时）+ GitHub API 活跃度核对，结论：
+
+| 源 | 节点 | TCP 存活 | 更新 | 定位 |
+|---|---|---|---|---|
+| leidahub.top（旧主源） | 500 | **0/500** | 6h | 降为补充，78% 是 ss |
+| MetaFetch | 232 | 69/227 (30.4%) | **每小时整点**（Workers） | 主力 |
+| lemonnova | 83 | — | 每天多轮复核 | **唯一硬带宽门槛**（三轮中位数 ≥0.5MB/s、亚洲高速 ≥2MB/s），节点名标 MB/s |
+| free-proxy-airport | 61 | 26/61 (42.6%) | ~8-12h | 主力小池 |
+
+**实测收益**：旧池 4/515 可用 → 新组合 64/320（20%）；
+proxy-stable 选出「爱沙尼亚 3-6MB/s」两次测速 16.49/23.34 Mbps，
+Google 200 (1.35s)、YouTube 200 (1.68s)。
+
+**关键约束**：
+- `raw.githubusercontent.com` 本机 DNS 污染为 0.0.0.0，只能用 CDN /
+  GitHub Pages（jsDelivr / lemonnova.github.io / sunmiao4458.github.io）
+- Au1rxx 虽验证最严（双轮 HTTP 转发），但 12-28 后停更且实测 1% TCP，弃用
+- 免费节点国内可达性结构性稀缺：LeilaoMi 用 86 源 76784 节点最终只有 9 条
+  国内可达；收益来自「预筛小池 + 高频 url-test」而非堆数量
