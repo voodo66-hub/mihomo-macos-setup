@@ -150,18 +150,51 @@ stable = [r for r in results if r[1] >= FLOOR and r[2] >= FLOOR]
 single = [r for r in results if r not in stable and r[1] >= FLOOR]
 others = [r for r in results if r not in stable and r not in single]
 
+# 2026-12-29：Gemini 可达性校验。
+# 实测「爱沙尼亚 3-6MB/s」带宽 16/23 Mbps 但 gemini.google.com 000
+# （Google AI 按出口 IP 单独封锁），而较低带宽的德国节点 Gemini 302 正常。
+# 只测 Cloudflare 速度源会选中"能下载但打不开 Gemini"的节点。
+# 因此对稳定候选额外测 gemini.google.com，优先从能打开的节点里选。
+def gemini_ok(n):
+    try:
+        switch(n)
+        time.sleep(0.15)
+        r = subprocess.run(
+            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+             "--max-time", "8", "-x", f"http://127.0.0.1:{PORT}",
+             "https://gemini.google.com"],
+            capture_output=True, text=True, timeout=12)
+        return r.stdout.strip() not in ("000", "")
+    except Exception:
+        return False
+
+candidates = stable or single or others
 print()
 print("=" * 62)
 print(f"稳定（两次都 >= {FLOOR} Mbps）: {len(stable)}/{len(results)}")
 for n, m1, m2 in sorted(stable, key=lambda x: latency(x[0])):
     print(f"  [稳定] {min(m1,m2):6.2f} Mbps  延迟 {latency(n):5d}ms  {n[:36]}")
 
-if stable:
+print("\nGemini 可达性校验（Google AI 按出口 IP 单独封锁）:")
+gemini_pass = []
+for n, m1, m2 in candidates[:8]:
+    ok = gemini_ok(n)
+    print(f"  [{'✅' if ok else '❌'}] {n[:40]}", flush=True)
+    if ok:
+        gemini_pass.append((n, m1, m2))
+
+if gemini_pass:
+    # 优先稳定且 Gemini 可用，其次延迟低
+    g_stable = [r for r in gemini_pass if r[1] >= FLOOR and r[2] >= FLOOR]
+    pool = g_stable or gemini_pass
+    best = min(pool, key=lambda r: latency(r[0]))
+    reason = "Gemini 可达 + " + ("两次测速均达标、延迟最低" if g_stable else "可用候选中延迟最低")
+elif stable:
     best = min(stable, key=lambda r: latency(r[0]))
-    reason = f"两次测速均 >= {FLOOR} Mbps，达标节点中延迟最低"
+    reason = f"两次测速均 >= {FLOOR} Mbps，达标节点中延迟最低（无 Gemini 可用节点）"
 elif single:
     best = max(single, key=lambda r: min(r[1], r[2]))
-    reason = f"无两次达标节点，降级选单次达标的最高带宽"
+    reason = "无两次达标节点，降级选单次达标的最高带宽"
 else:
     best = max(others, key=lambda r: r[1])
     reason = "全部不达标，选最高带宽保连通"
