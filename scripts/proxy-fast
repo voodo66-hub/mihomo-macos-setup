@@ -5,7 +5,7 @@ set -uo pipefail
 CONF="${MIHOMO_CONFIG:-$HOME/.config/mihomo/config.yaml}"
 API="http://127.0.0.1:9099"
 PORT="${MIHOMO_PORT:-7890}"
-TEST_URL="http://cachefly.cachefly.net/10mb.test"
+TEST_URL="https://speed.cloudflare.com/__down?bytes=10000000"
 AUTO=0
 
 for arg in "$@"; do
