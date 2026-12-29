@@ -7,3 +7,4 @@ country.mmdb
 # 真实节点配置含密码，只提交 config.example.yaml
 config.yaml
 .DS_Store
+state/
