@@ -53,14 +53,23 @@ FLOOR = float(os.environ["FLOOR"])
 AUTO = os.environ.get("AUTO") == "1"
 
 
-def req(path, data=None):
-    r = urllib.request.Request(
-        f"{API}{path}",
-        data=json.dumps(data).encode() if data else None,
-        method="PUT" if data else "GET",
-        headers={"Content-Type": "application/json"},
-    )
-    return urllib.request.urlopen(r, timeout=8).read()
+def req(path, data=None, retries=3):
+    # 2026-12-31：refresh-nodes 重启内核瞬间会 Connection refused，
+    # 自动维护恰好撞上时报堆栈失败，加短重试掩盖这个瞬时窗口。
+    last = None
+    for attempt in range(retries):
+        try:
+            r = urllib.request.Request(
+                f"{API}{path}",
+                data=json.dumps(data).encode() if data else None,
+                method="PUT" if data else "GET",
+                headers={"Content-Type": "application/json"},
+            )
+            return urllib.request.urlopen(r, timeout=8).read()
+        except Exception as exc:
+            last = exc
+            time.sleep(1.5 * (attempt + 1))
+    raise last
 
 
 proxies = json.loads(req("/proxies"))["proxies"]
@@ -150,21 +159,26 @@ stable = [r for r in results if r[1] >= FLOOR and r[2] >= FLOOR]
 single = [r for r in results if r not in stable and r[1] >= FLOOR]
 others = [r for r in results if r not in stable and r not in single]
 
-# 2026-12-29：Gemini 可达性校验。
-# 实测「爱沙尼亚 3-6MB/s」带宽 16/23 Mbps 但 gemini.google.com 000
-# （Google AI 按出口 IP 单独封锁），而较低带宽的德国节点 Gemini 302 正常。
-# 只测 Cloudflare 速度源会选中"能下载但打不开 Gemini"的节点。
-# 因此对稳定候选额外测 gemini.google.com，优先从能打开的节点里选。
+# 2026-12-31：Gemini 登录链路双端点校验（不只是通不通，还要不被风控）。
+# 实测「荷兰 bccdd2」gemini.google.com 返回 403（Google 风控标记该出口 IP），
+# 浏览器报「登录异常」，而同一节点 accounts.google.com 302 正常——
+# 只测单个 200/302 会把 403 误判为可用。
+# 因此要求 accounts.google.com 与 gemini.google.com 均为 200/302，
+# 明确拒绝 403/429/000。
+def http_code(url):
+    r = subprocess.run(
+        ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+         "--max-time", "8", "-x", f"http://127.0.0.1:{PORT}", url],
+        capture_output=True, text=True, timeout=12)
+    return r.stdout.strip()
+
 def gemini_ok(n):
     try:
         switch(n)
         time.sleep(0.15)
-        r = subprocess.run(
-            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-             "--max-time", "8", "-x", f"http://127.0.0.1:{PORT}",
-             "https://gemini.google.com"],
-            capture_output=True, text=True, timeout=12)
-        return r.stdout.strip() not in ("000", "")
+        c1 = http_code("https://accounts.google.com")
+        c2 = http_code("https://gemini.google.com")
+        return c1 in ("200", "302") and c2 in ("200", "302")
     except Exception:
         return False
 
@@ -175,11 +189,19 @@ print(f"稳定（两次都 >= {FLOOR} Mbps）: {len(stable)}/{len(results)}")
 for n, m1, m2 in sorted(stable, key=lambda x: latency(x[0])):
     print(f"  [稳定] {min(m1,m2):6.2f} Mbps  延迟 {latency(n):5d}ms  {n[:36]}")
 
-print("\nGemini 可达性校验（Google AI 按出口 IP 单独封锁）:")
+print("\nGemini 登录链路校验（accounts + gemini 均须 200/302，拒绝 403 风控）:")
 gemini_pass = []
-for n, m1, m2 in candidates[:8]:
-    ok = gemini_ok(n)
-    print(f"  [{'✅' if ok else '❌'}] {n[:40]}", flush=True)
+for n, m1, m2 in candidates[:10]:
+    try:
+        switch(n)
+        time.sleep(0.15)
+        c1 = http_code("https://accounts.google.com")
+        c2 = http_code("https://gemini.google.com")
+        ok = c1 in ("200", "302") and c2 in ("200", "302")
+    except Exception:
+        c1 = c2 = "000"
+        ok = False
+    print(f"  [{'✅' if ok else '❌'}] accounts={c1} gemini={c2}  {n[:36]}", flush=True)
     if ok:
         gemini_pass.append((n, m1, m2))
 
